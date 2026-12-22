@@ -12,11 +12,20 @@ What the script does
 --------------------
 1. Walks the directory the user supplies and finds every "resource directory"
    (a directory that directly contains a ``project.prop`` file).
-2. Reads the Aviary organization ID from the ``aviaryOrg`` field of a
-   ``project.prop`` file.
-3. Reuses the Aviary collection titled ``MPS Upload {today's date}`` if one
-   already exists in the organization; otherwise creates it with
-   ``is_public = false`` and ``is_featured = true``.
+2. Reads the Aviary organization ID from the ``aviaryOrg`` field of EACH
+   resource directory's ``project.prop`` file, so one batch can contain
+   deposits for several organizations. A deposit with no ``aviaryOrg`` is
+   skipped and logged as a Failure; it is never sent to another deposit's
+   organization.
+3. For each organization in the batch, reuses the Aviary collection titled
+   ``MPS Upload {today's date}`` if one already exists in that organization;
+   otherwise creates it with ``is_public = false`` and ``is_featured = true``.
+   Before anything is created, each deposit is checked:
+     * If the CSV log (``--log-file``) already has a Success row for the same
+       aviaryOrg, depositnumber and shelfnum, an error is shown and the deposit
+       is skipped. Use ``--force`` to import it again.
+     * If no media file is found, an error is shown, the deposit is logged as a
+       Failure, and no resource or URN is created (even with ``--force``).
 4. For each resource directory creates one Aviary resource. By default the
    resource is built from the project.prop metadata mapping:
        title       <- project.prop "title" (falls back to "shelfnum", then
@@ -51,7 +60,8 @@ What the script does
    import proceed. If ``--importMarc`` is not given, or ``alephID`` is NULL, or
    the MARC fetch/import fails, the project.prop metadata mapping above is used.
 5. Imports one Aviary media file for every ``.mp3`` / ``.mp4`` / ``.mov`` found
-   anywhere under that resource's ``deliverable`` subdirectory, sorted
+   anywhere under that resource's ``deliverable`` subdirectory (ignoring any
+   ``*-playlist`` folder, which holds a separate DRS playlist object), sorted
    alphanumerically by filename. Each media file is created with
        access = true, is_downloadable = false, is_360 = false.
    Media is uploaded straight to Wasabi as a multipart (chunked)
@@ -81,10 +91,19 @@ What the script does
        is_caption = true, is_public = true, language = en,
        title = filename without extension.
 
-If the optional ``--mint-urns`` flag is given, after each resource is created
-the script mints a persistent NRS URN that resolves to the resource's Aviary
-persistent_url (using the ``urn-minter`` library) and records it in the log's
-``URN`` column. NRS credentials come from the environment/.env (NRS_ENDPOINT,
+If the optional ``--mint-urns`` flag is given, the script mints a persistent NRS
+URN (using the ``urn-minter`` library) BEFORE it creates each resource, then
+creates the resource with that URN as its ``custom_unique_identifier`` and as an
+Identifier / "URN" metadata element. The URN is minted for the NRS delivery
+application "AVIARY", whose target should be
+``https://av.lib.harvard.edu/c/<URN>``. That address cannot be sent when minting,
+because the URN is not known until NRS returns it; NRS builds it from its own
+AVIARY setting. The script prints the address for each resource and checks that
+it redirects to that resource. Aviary finds the resource by its custom_unique_identifier, so the URN only
+works if that field is set. If minting fails, the deposit is logged as a Failure
+and no resource is created. With ``--importMarc``, Aviary creates the resource
+itself, so the URN is added to it right after the import. The URN is recorded in
+the log's ``URN`` column. NRS credentials come from the environment/.env (NRS_ENDPOINT,
 NRS_AGENT, NRS_APIGEE_API_KEY). The authority path is read from the
 ``authorityPath`` field of ``audio.properties`` or ``video.properties`` at the
 resource-directory root, falling back to ``--urn-authority`` (default
@@ -96,7 +115,7 @@ upload, which uses the multipart flow described in step 5)
 (https://github.com/WeAreAVP/aviary-api-scripts).
 
 The API base URL does NOT need to be supplied: it is derived automatically
-from the ``aviaryOrg`` value in project.prop (see ``resolve_base_url``).
+from each deposit's ``aviaryOrg`` value (see ``resolve_base_url``).
 
 Usage
 -----
@@ -109,8 +128,9 @@ Usage
     # alephID is present), falling back to the metadata mapping on failure.
     python3 aviary_directory_import.py /path/to/dir --importMarc
 
-    # Mint a persistent NRS URN per resource, record it in the log's URN
-    # column, and add it to the resource metadata (Identifier / "URN").
+    # Mint a persistent NRS URN per resource, set it as the resource's custom
+    # unique identifier, add it to the metadata (Identifier / "URN"), and record
+    # it in the log's URN column.
     # Requires the urn-minter library and NRS credentials in a .env file.
     python3 aviary_directory_import.py /path/to/dir --mint-urns
 
@@ -120,6 +140,10 @@ Usage
 
     # Force the old single-request upload (5 GB max per file).
     python3 aviary_directory_import.py /path/to/dir --no-multipart
+
+    # Import again even if the log already shows the deposit as successful.
+    # This creates a second resource; to redo just one deposit, give its folder.
+    python3 aviary_directory_import.py /path/to/one_deposit --force
 
     # Preview the planned API calls without contacting Aviary.
     python3 aviary_directory_import.py /path/to/dir --dry-run
@@ -206,6 +230,15 @@ HOLLIS_MARC_BASE_URL = "https://webservices.lib.harvard.edu/rest/marc/hollis/"
 # permission for it. Override with --urn-authority.
 URN_AUTHORITY_PATH = "HUL.TEST"
 
+# NRS delivery application that URNs are minted for. NRS builds the target URL
+# from the URN itself (.../c/<URN>), so no Aviary URL is needed to mint one.
+URN_DELIVERY_APPLICATION = "AVIARY"
+
+# Aviary address for a URN: this base + the URN. It works for every Harvard
+# organization, and redirects to the resource whose custom_unique_identifier is
+# that URN. Used to show and check each address (NRS has its own setting).
+URN_AVIARY_BASE_URL = "https://av.lib.harvard.edu/c/"
+
 # A MARC XML import runs asynchronously and can take a while; bound the wait.
 MARC_IMPORT_TIMEOUT = 900.0    # max seconds to wait for one MARC import job
 MARC_IMPORT_INTERVAL = 5.0     # seconds between import-status checks
@@ -226,6 +259,10 @@ INDEX_FILENAME_SUFFIX = "playlist.xml"
 DELIVERABLE_DIR_NAME = "deliverable"
 PLAYLISTS_DIR_NAME = "playlists"
 CAPTIONS_DIR_NAME = "captions"
+
+# Sibling "<item>-playlist" folders hold a separate DRS playlist object. They
+# contain their own deliverable/playlists but no media, so they are ignored.
+PLAYLIST_OBJECT_DIR_SUFFIX = "-playlist"
 
 # Caption transcript files: .vtt files in the resource's "captions" subdir.
 CAPTION_EXTENSIONS = (".vtt",)
@@ -472,11 +509,20 @@ def media_display_name(file_path):
 
 
 def find_subdirectory(start_dir, target_name):
-    """Find the first directory named ``target_name`` (case-insensitive)."""
+    """Find the first directory named ``target_name`` (case-insensitive).
+
+    Folders ending in "-playlist" (DRS playlist objects, e.g.
+    ``sch00240c00185-playlist/deliverable``) are never searched. Folders are
+    visited in alphabetical order so the result does not depend on the order
+    the file system lists them.
+    """
     target = target_name.lower()
     if os.path.basename(start_dir.rstrip(os.sep)).lower() == target:
         return start_dir
     for root, dirs, _files in os.walk(start_dir):
+        dirs[:] = sorted(
+            d for d in dirs
+            if not d.lower().endswith(PLAYLIST_OBJECT_DIR_SUFFIX))
         for d in dirs:
             if d.lower() == target:
                 return os.path.join(root, d)
@@ -815,12 +861,13 @@ class AviaryClient:
     # -- resources --------------------------------------------------------- #
 
     def create_resource(self, collection_id, resource_user_key, title,
-                         metadata, access):
+                         metadata, access, custom_unique_identifier=""):
         """Create a resource and return its id.
 
         metadata is the Aviary metadata dict (field -> list of
         {vocabulary, value}), built from project.prop by
-        build_resource_metadata().
+        build_resource_metadata(). custom_unique_identifier (the minted URN)
+        is sent only if given; it must be unique within the organization.
         """
         url = self._url("api/v1/resources")
         data = {
@@ -830,10 +877,13 @@ class AviaryClient:
             "access": access,
             "metadata": metadata,
         }
+        if custom_unique_identifier:
+            data["custom_unique_identifier"] = custom_unique_identifier
         if self.dry_run:
             fields = ", ".join(f"{k}({len(v)})" for k, v in metadata.items())
             print(f"    [dry-run] POST {url}  "
-                  f"title={title!r} access={access!r} metadata=[{fields}]")
+                  f"title={title!r} access={access!r} metadata=[{fields}] "
+                  f"custom_unique_identifier={custom_unique_identifier!r}")
             return "DRY-RUN-RESOURCE-ID"
         response = requests.post(url, headers=self._headers(), json=data,
                                  timeout=HTTP_TIMEOUT)
@@ -860,22 +910,19 @@ class AviaryClient:
         self._pace()
         self._require_ok(response, "Resource access update")
 
-    def get_resource_urls(self, resource_id):
-        """Return a resource's URLs as {"direct_url": .., "persistent_url": ..}
-        via GET /api/v1/resources/{id}. Missing values are "".
+    def get_resource_info(self, resource_id):
+        """Return {"direct_url": .., "custom_unique_identifier": ..} for a
+        resource via GET /api/v1/resources/{id}.
 
-        The fields appear on the resource object (and under data.update in some
-        responses): persistent_url is the stable "/r/..." link; direct_url is
-        the collection_resources path.
+        A missing direct_url is "". custom_unique_identifier is None if Aviary
+        did not report the field at all, and "" if it is reported as blank.
         """
-        result = {"direct_url": "", "persistent_url": ""}
+        result = {"direct_url": "", "custom_unique_identifier": None}
         if self.dry_run:
-            return {
-                "direct_url": f"https://example.aviaryplatform.com/collections/"
-                              f"0/collection_resources/{resource_id}",
-                "persistent_url": f"https://example.aviaryplatform.com/r/"
-                                  f"{resource_id}",
-            }
+            result["direct_url"] = (
+                f"https://example.aviaryplatform.com/collections/0/"
+                f"collection_resources/{resource_id}")
+            return result
         url = self._url(f"api/v1/resources/{resource_id}")
         try:
             response = requests.get(url, headers=self._headers(),
@@ -887,47 +934,54 @@ class AviaryClient:
         data = payload.get("data") if isinstance(payload, dict) else None
         if isinstance(data, list):
             data = data[0] if data else None
+        # The fields are on the resource object, or under data.update.
         for candidate in (data, (data or {}).get("update")
                           if isinstance(data, dict) else None):
             if not isinstance(candidate, dict):
                 continue
-            for key in result:
-                if not result[key] and candidate.get(key):
-                    result[key] = candidate[key]
+            if not result["direct_url"] and candidate.get("direct_url"):
+                result["direct_url"] = candidate["direct_url"]
+            if (not result["custom_unique_identifier"]
+                    and "custom_unique_identifier" in candidate):
+                result["custom_unique_identifier"] = str(
+                    candidate["custom_unique_identifier"] or "").strip()
         return result
 
-    def add_resource_urn_metadata(self, resource_id, urn):
-        """Record the URN on a resource via PUT /api/v1/resources/{id}.
+    def set_custom_unique_identifier(self, resource_id, value):
+        """Set custom_unique_identifier via PUT /api/v1/resources/{id}.
 
-        Two separate PUTs so a failure of one does not undo the other:
-          1. metadata -- append an Identifier element (vocabulary "URN") using
-             the create-style shape {FieldLabel: [{"vocabulary":..,"value":..}]}.
-             This APPENDS to existing Identifier metadata, so only the new URN
-             element is sent (re-sending existing entries would duplicate them).
-          2. custom_unique_identifier -- set the resource's custom unique
-             identifier to the URN. The update endpoint accepts this as a
-             top-level field; it must be unique within the organization (a
-             duplicate value returns an error and applies no change).
+        It must be unique within the organization (a duplicate value returns an
+        error and applies no change).
+        """
+        url = self._url(f"api/v1/resources/{resource_id}")
+        if self.dry_run:
+            print(f"      [dry-run] PUT {url}  "
+                  f"custom_unique_identifier={value!r}")
+            return
+        response = requests.put(url, headers=self._headers(),
+                                json={"custom_unique_identifier": value},
+                                timeout=HTTP_TIMEOUT)
+        self._pace()
+        self._require_ok(response, "Resource custom_unique_identifier update")
+
+    def add_urn_identifier_metadata(self, resource_id, urn):
+        """Append an Identifier / "URN" metadata element to a resource.
+
+        This PUT APPENDS to existing Identifier metadata, so only the new
+        element is sent (re-sending existing entries would duplicate them).
         """
         url = self._url(f"api/v1/resources/{resource_id}")
         if self.dry_run:
             print(f"      [dry-run] PUT {url}  metadata.Identifier += "
                   f"{{vocabulary: 'URN', value: {urn!r}}}")
-            print(f"      [dry-run] PUT {url}  custom_unique_identifier={urn!r}")
             return
-        # 1. Append the URN Identifier metadata element.
-        meta_body = {"metadata": {"Identifier": [{"vocabulary": "URN",
-                                                  "value": urn}]}}
-        r1 = requests.put(url, headers=self._headers(), json=meta_body,
-                          timeout=HTTP_TIMEOUT)
+        response = requests.put(
+            url, headers=self._headers(),
+            json={"metadata": {"Identifier": [{"vocabulary": "URN",
+                                               "value": urn}]}},
+            timeout=HTTP_TIMEOUT)
         self._pace()
-        self._require_ok(r1, "Resource URN metadata update")
-        # 2. Set the custom_unique_identifier string field (own request).
-        cui_body = {"custom_unique_identifier": urn}
-        r2 = requests.put(url, headers=self._headers(), json=cui_body,
-                          timeout=HTTP_TIMEOUT)
-        self._pace()
-        self._require_ok(r2, "Resource custom_unique_identifier update")
+        self._require_ok(response, "Resource URN metadata update")
 
     # -- media files ------------------------------------------------------- #
 
@@ -1448,33 +1502,147 @@ def create_resource_via_marc(client, collection_id, hollis_id, job_title,
     return chosen
 
 
-def mint_resource_urn(application_id, aviary_url, authority_path, dry_run):
-    """Mint a persistent NRS URN that resolves to a created Aviary URL.
+def mint_resource_urn(application_id, authority_path, dry_run):
+    """Mint a persistent NRS URN for an Aviary resource. Returns (urn, error).
 
-    Wraps urn_minter.mint_urns for the single-resource case: builds one
-    MintItem (explicit-URL form, file-sequenced resource name) and returns the
-    minted URN string, or "" on failure. NRS credentials come from the
-    environment (NRS_ENDPOINT / NRS_AGENT / NRS_APIGEE_API_KEY) via the
-    library's NRSClientConfig.from_settings() fallback, so no config is passed.
+    The URN is minted for the AVIARY delivery application, so NRS builds its
+    target from the URN and the resource does not have to exist yet. It starts
+    working once a resource has the URN as its custom_unique_identifier.
 
-    mint_urns does not raise on API errors (auth/server/transport become a
-    MintResult with an error message), so callers just check the returned "".
+    NRS credentials come from the environment (NRS_ENDPOINT / NRS_AGENT /
+    NRS_APIGEE_API_KEY) via the library's NRSClientConfig.from_settings()
+    fallback, so no config is passed. In a dry run nothing is minted and the
+    placeholder "DRY-RUN-URN" is returned.
     """
-    item = MintItem(application_id, CreateResourceDetails(
-        authority_path=authority_path,
-        status=Status.ACTIVE,
-        url=aviary_url,
-        sequence=SequenceName.FILE,
-    ))
-    result = mint_urns([item], dry_run=dry_run)[0]
+    try:
+        item = MintItem(application_id, CreateResourceDetails(
+            authority_path=authority_path,
+            status=Status.ACTIVE,
+            delivery_application_name=URN_DELIVERY_APPLICATION,
+            sequence=SequenceName.FILE,
+        ))
+        result = mint_urns([item], dry_run=dry_run)[0]
+    except Exception as exc:  # e.g. an urn-minter version without this form
+        return "", f"{type(exc).__name__}: {exc}"
     if dry_run:
-        # dry_run returns an empty-URN MintResult (no urn, no error): the
-        # payload was built and logged but NRS was never called.
+        # dry_run returns a MintResult with no urn: the payload was built but
+        # NRS was never called.
+        return ("", str(result.error)) if result.error else ("DRY-RUN-URN", "")
+    if result.ok and result.urn:
+        return result.urn, ""
+    return "", str(result.error or "NRS returned no URN")
+
+
+def check_urn_address(urn, resource_id):
+    """Check that a URN's Aviary address redirects to the given resource.
+
+    Returns "" if it does, or a description of the problem. This checks the
+    Aviary address only, not where NRS sends the URN.
+    """
+    try:
+        # Only the redirect is needed, so the page itself is not followed. No
+        # Aviary token is sent: this is the public address.
+        response = requests.get(URN_AVIARY_BASE_URL + urn,
+                                allow_redirects=False, timeout=HTTP_TIMEOUT)
+    except requests.exceptions.RequestException as exc:
+        return f"request failed: {exc}"
+    target = response.headers.get("Location", "")
+    if re.search(rf"/collection_resources/{re.escape(str(resource_id))}(?!\d)",
+                 target):
         return ""
-    if result.ok:
-        return result.urn
-    print(f"    WARNING: URN mint failed for {aviary_url}: {result.error}")
-    return ""
+    return (f"HTTP {response.status_code}, redirects to "
+            f"{target or 'nothing'}")
+
+
+def read_organization_id(resource_dir):
+    """Return the aviaryOrg value from a deposit's project.prop, or ""."""
+    props = parse_prop_file(os.path.join(resource_dir, "project.prop"))
+    value = props.get("aviaryOrg")
+    return "" if is_null_value(value) else value.strip()
+
+
+def resolve_collection(client, title, description):
+    """Return the id of the client's organization's collection with this title,
+    creating the collection if it does not exist."""
+    print(f"\n--- Resolving collection for organization "
+          f"{client.organization_id} ---")
+    collection_id = client.find_collection_by_title(title)
+    if collection_id is not None:
+        print(f"    Found existing collection titled {title!r}; "
+              f"reusing it (id {collection_id}).")
+        return collection_id
+    print(f"    No existing collection titled {title!r}; creating a new one.")
+    collection_id = client.create_collection(
+        title=title, description=description)
+    print(f"    -> collection id: {collection_id}")
+    return collection_id
+
+
+def deposit_log_key(props):
+    """Key that identifies a deposit in the log, or None.
+
+    ``props`` is a project.prop dict or a CSV log row (same field names).
+    Returns None if there is no depositnumber, since the other fields are not
+    enough to say that two deposits are the same.
+    """
+    def clean(name):
+        value = props.get(name)
+        return "" if is_null_value(value) else value.strip()
+
+    if not clean("depositnumber"):
+        return None
+    return (clean("aviaryOrg"), clean("depositnumber"), clean("shelfnum"))
+
+
+def read_logged_successes(log_path):
+    """Return {deposit key: log row} for deposits logged as successful.
+
+    Rows from dry runs are ignored, including those that older versions of
+    this script logged as "Success".
+    """
+    if not os.path.isfile(log_path):
+        return {}
+    successes = {}
+    with open(log_path, newline="", encoding="utf-8-sig",
+              errors="replace") as fh:
+        for row in csv.DictReader(fh):
+            if (row.get("Success") or "").strip().lower() != "success":
+                continue
+            if "DRY-RUN" in (row.get("URL") or ""):
+                continue
+            key = deposit_log_key(row)
+            if key:
+                successes[key] = row
+    return successes
+
+
+def has_media(resource_dir):
+    """True if the deposit has at least one media file to import."""
+    deliverable_dir = find_subdirectory(resource_dir, DELIVERABLE_DIR_NAME)
+    return bool(deliverable_dir and find_media_files(deliverable_dir))
+
+
+def build_failure_log_row(resource_dir):
+    """CSV log row for a deposit that failed before its import could start."""
+    props = parse_prop_file(os.path.join(resource_dir, "project.prop"))
+    title = next((props[k].strip() for k in ("title", "shelfnum")
+                  if not is_null_value(props.get(k))),
+                 os.path.basename(resource_dir.rstrip(os.sep)))
+    return {
+        "date": datetime.datetime.now().isoformat(timespec="seconds"),
+        "title": title,
+        "aviaryOrg": props.get("aviaryOrg", "").strip(),
+        "ownercode": props.get("ownercode", "").strip(),
+        "depositnumber": props.get("depositnumber", "").strip(),
+        "shelfnum": props.get("shelfnum", "").strip(),
+        "Success": "Failure",
+        "#media": 0,
+        "#indexes": 0,
+        "#captions": 0,
+        "URL": "",
+        "URN": "",
+        "emailSuccess": parse_dmart_email_success(resource_dir),
+    }
 
 
 def process_resource_directory(client, collection_id, resource_dir, args,
@@ -1484,6 +1652,8 @@ def process_resource_directory(client, collection_id, resource_dir, args,
     media_ready_interval = args.media_ready_interval
     name = os.path.basename(resource_dir.rstrip(os.sep))
     print(f"\n=== Resource directory: {name} ===")
+    print(f"    organization: {client.organization_id} "
+          f"(collection id {collection_id})")
 
     props = parse_prop_file(os.path.join(resource_dir, "project.prop"))
     # Title comes from project.prop "title"; if that is NULL/blank, fall back
@@ -1523,6 +1693,28 @@ def process_resource_directory(client, collection_id, resource_dir, args,
     }
     log_row = counts["log_row"]
 
+    # Mint the URN first (opt-in), so the resource can be created with it as
+    # its custom_unique_identifier.
+    urn = ""
+    if args.mint_urns:
+        # Authority path comes from audio/video.properties (authorityPath) at
+        # the resource-dir root; --urn-authority is the fallback if absent.
+        authority_path = find_authority_path(resource_dir)
+        if authority_path:
+            print(f"    authorityPath: {authority_path}")
+        else:
+            authority_path = args.urn_authority
+            print(f"    authorityPath: not found in audio/video.properties; "
+                  f"using fallback {authority_path!r}")
+        urn, mint_error = mint_resource_urn(resource_user_key, authority_path,
+                                            args.dry_run)
+        if not urn:
+            print(f"    ERROR: URN mint failed ({mint_error}); no resource "
+                  f"created.")
+            return counts
+        log_row["URN"] = "" if args.dry_run else urn
+        print(f"    -> URN: {urn}")
+
     # Resource creation. By default the resource is built from the project.prop
     # metadata mapping. Only when --importMarc is passed AND project.prop has a
     # usable alephID is the resource built from the Harvard HOLLIS MARC XML
@@ -1552,6 +1744,19 @@ def process_resource_directory(client, collection_id, resource_dir, args,
                 except Exception as exc:
                     print(f"      WARNING: could not set access on resource "
                           f"{resource_id}: {exc}")
+                if urn:
+                    # The import API cannot take a URN, so add it now. (The
+                    # custom_unique_identifier is checked further down.)
+                    for what, call in (
+                            ("custom unique identifier",
+                             client.set_custom_unique_identifier),
+                            ("Identifier metadata",
+                             client.add_urn_identifier_metadata)):
+                        try:
+                            call(resource_id, urn)
+                        except Exception as exc:
+                            print(f"      WARNING: could not record URN as "
+                                  f"{what} on resource {resource_id}: {exc}")
         elif not is_null_value(aleph_raw):
             print(f"    alephID     : {aleph_raw!r} (could not normalize to a "
                   f"9-, 17-, or 18-digit id; using metadata mapping)")
@@ -1559,52 +1764,57 @@ def process_resource_directory(client, collection_id, resource_dir, args,
             print("    alephID     : NULL; using metadata mapping")
 
     if resource_id is None:
+        metadata = build_resource_metadata(props)
+        if urn:
+            metadata.setdefault("Identifier", []).append(
+                {"vocabulary": "URN", "value": urn})
         try:
             resource_id = client.create_resource(
                 collection_id=collection_id,
                 resource_user_key=resource_user_key,
                 title=title,
-                metadata=build_resource_metadata(props),
+                metadata=metadata,
                 access=access,
+                custom_unique_identifier=urn,
             )
         except Exception as exc:
             print(f"    ERROR creating resource: {exc}")
+            if urn and not args.dry_run:
+                print(f"    ERROR: {urn} was already minted but has no "
+                      f"resource; it is recorded in the log.")
             return counts
     counts["resource"] = 1
-    resource_urls = client.get_resource_urls(resource_id)
-    log_row["URL"] = resource_urls.get("direct_url", "")
+    info = client.get_resource_info(resource_id)
+    log_row["URL"] = info["direct_url"]
     print(f"    -> resource id: {resource_id}")
 
-    # Mint a persistent NRS URN that resolves to the resource's persistent_url
-    # (opt-in).
-    persistent_url = resource_urls.get("persistent_url", "")
-    if args.mint_urns and persistent_url:
-        # Authority path comes from audio/video.properties (authorityPath) at
-        # the resource-dir root; --urn-authority is the fallback if absent.
-        authority_path = find_authority_path(resource_dir)
-        if authority_path:
-            print(f"    authorityPath: {authority_path}")
+    # The URN only resolves if Aviary has it as the custom_unique_identifier,
+    # so confirm that it was saved, and set it if not.
+    if urn and not args.dry_run:
+        saved = info["custom_unique_identifier"]
+        if saved == urn:
+            print("    -> URN saved as custom unique identifier")
+        elif saved is None:
+            print(f"    WARNING: could not confirm that {urn} is the custom "
+                  f"unique identifier of resource {resource_id}; please check "
+                  f"it in Aviary.")
         else:
-            authority_path = args.urn_authority
-            print(f"    authorityPath: not found in audio/video.properties; "
-                  f"using fallback {authority_path!r}")
-        urn = mint_resource_urn(resource_user_key, persistent_url,
-                                authority_path, args.dry_run)
-        log_row["URN"] = urn
-        if urn:
-            print(f"    -> URN: {urn}")
-        # Record the URN as a resource metadata element (Identifier / "URN").
-        urn_for_metadata = urn or ("DRY-RUN-URN" if args.dry_run else "")
-        if urn_for_metadata:
             try:
-                client.add_resource_urn_metadata(resource_id, urn_for_metadata)
-                if urn:
-                    print("    -> recorded URN in resource metadata")
+                client.set_custom_unique_identifier(resource_id, urn)
+                print("    -> URN set as custom unique identifier")
             except Exception as exc:
-                print(f"    WARNING: could not record URN metadata on resource "
+                print(f"    ERROR: {urn} will not resolve: could not set it as "
+                      f"the custom unique identifier of resource "
                       f"{resource_id}: {exc}")
-    elif args.mint_urns and not persistent_url:
-        print("    WARNING: no persistent_url for resource; skipping URN mint")
+    if urn:
+        print(f"    -> URN address: {URN_AVIARY_BASE_URL}{urn}")
+        if not args.dry_run:
+            problem = check_urn_address(urn, resource_id)
+            if problem:
+                print(f"    WARNING: the URN address does not lead to resource "
+                      f"{resource_id} ({problem}).")
+            else:
+                print("       (checked: leads to this resource)")
 
     # Locate the deliverable directory for this resource.
     deliverable_dir = find_subdirectory(resource_dir, DELIVERABLE_DIR_NAME)
@@ -1791,8 +2001,10 @@ def parse_args(argv=None):
              "built from the project.prop metadata mapping.")
     parser.add_argument(
         "--mint-urns", dest="mint_urns", action="store_true",
-        help="After creating each resource, mint a persistent NRS URN that "
-             "resolves to its Aviary URL (recorded in the log's URN column). "
+        help="Before creating each resource, mint a persistent NRS URN and "
+             "set it as the resource's custom unique identifier (also recorded "
+             "in its metadata and the log's URN column). If minting fails, the "
+             "resource is not created. "
              "Requires the urn-minter library and NRS credentials in the "
              "environment/.env (NRS_ENDPOINT, NRS_AGENT, NRS_APIGEE_API_KEY).")
     parser.add_argument(
@@ -1806,6 +2018,11 @@ def parse_args(argv=None):
         "--log-file", default="mps_aviary_import_log.csv",
         help="CSV log file; one row is appended per resource directory "
              "(default mps_aviary_import_log.csv in the current directory).")
+    parser.add_argument(
+        "--force", action="store_true",
+        help="Import deposits even if the log file already shows them as "
+             "successful. This creates a second resource (and, with "
+             "--mint-urns, a second URN) for each one.")
     parser.add_argument(
         "--dry-run", action="store_true",
         help="Scan and print the planned API calls without contacting Aviary.")
@@ -1837,57 +2054,76 @@ def main(argv=None):
         sys.exit(f"ERROR: no directories containing project.prop found under "
                  f"{input_dir}")
 
-    # Organization ID comes from a project.prop (org is the same for the batch).
-    first_props = parse_prop_file(os.path.join(resource_dirs[0], "project.prop"))
-    organization_id = first_props.get("aviaryOrg", "").strip()
-    if not organization_id:
-        sys.exit("ERROR: 'aviaryOrg' not found in project.prop.")
+    # Each deposit names its own organization, so read aviaryOrg from every
+    # project.prop: a batch may mix deposits for several organizations.
+    org_by_dir = {d: read_organization_id(d) for d in resource_dirs}
+    org_counts = {}
+    for org_id in org_by_dir.values():
+        if org_id:
+            org_counts[org_id] = org_counts.get(org_id, 0) + 1
+    if not org_counts:
+        sys.exit("ERROR: 'aviaryOrg' not found in any project.prop.")
 
     today = datetime.date.today().strftime(DATE_FORMAT)
     collection_title = args.collection_title or f"MPS Upload {today}"
 
-    # Base URL is derived from aviaryOrg automatically (no separate input).
-    base_url = resolve_base_url(organization_id, override=args.base_url)
-
     print(f"Input directory     : {input_dir}")
     print(f"Resource directories: {len(resource_dirs)}")
-    print(f"Organization ID     : {organization_id}")
-    print(f"API base URL        : {base_url}")
+    print(f"Organizations       : {len(org_counts)}")
+    for org_id, count in org_counts.items():
+        # Base URL is derived from aviaryOrg automatically (no separate input).
+        print(f"    {org_id}: {count} deposit(s), API base URL "
+              f"{resolve_base_url(org_id, override=args.base_url)}")
+    missing = [d for d, org_id in org_by_dir.items() if not org_id]
+    for d in missing:
+        print(f"    WARNING: no aviaryOrg in {d}; it will be skipped.")
+    if args.base_url and len(org_counts) > 1:
+        print(f"    WARNING: --base-url/AVIARY_BASE_URL ({args.base_url}) is "
+              f"used for all {len(org_counts)} organizations.")
     print(f"Collection title    : {collection_title}")
     print(f"Mode                : {'DRY RUN' if args.dry_run else 'LIVE'}")
 
-    client = AviaryClient(
-        base_url=base_url,
-        token=args.token or "",
-        organization_id=organization_id,
-        wait=args.wait,
-        dry_run=args.dry_run,
-        retry_attempts=args.retry_attempts,
-        retry_backoff=args.retry_backoff,
-        # Multipart media upload settings.
-        multipart=not args.no_multipart,
-        part_size=part_size,
-    )
+    # One client and one collection per organization, set up when the first
+    # deposit for that organization is reached.
+    clients = {}
+    collections = {}
 
-    print("\n--- Resolving collection ---")
-    collection_id = client.find_collection_by_title(collection_title)
-    if collection_id is not None:
-        print(f"    Found existing collection titled {collection_title!r}; "
-              f"reusing it (id {collection_id}).")
-    else:
-        print(f"    No existing collection titled {collection_title!r}; "
-              f"creating a new one.")
-        collection_id = client.create_collection(
-            title=collection_title,
-            description=args.collection_description,
-        )
-        print(f"    -> collection id: {collection_id}")
+    def client_and_collection(org_id):
+        if not org_id:
+            raise RuntimeError("'aviaryOrg' not found in project.prop; "
+                               "deposit skipped.")
+        if org_id not in clients:
+            clients[org_id] = AviaryClient(
+                base_url=resolve_base_url(org_id, override=args.base_url),
+                token=args.token or "",
+                organization_id=org_id,
+                wait=args.wait,
+                dry_run=args.dry_run,
+                retry_attempts=args.retry_attempts,
+                retry_backoff=args.retry_backoff,
+                # Multipart media upload settings.
+                multipart=not args.no_multipart,
+                part_size=part_size,
+            )
+        if org_id not in collections:
+            collections[org_id] = resolve_collection(
+                clients[org_id], collection_title, args.collection_description)
+        return clients[org_id], collections[org_id]
 
     log_fields = ["date", "title", "aviaryOrg", "ownercode", "depositnumber",
                   "shelfnum", "Success", "#media", "#indexes", "#captions",
                   "URL", "URN", "emailSuccess"]
     log_path = os.path.abspath(args.log_file)
     write_header = not os.path.exists(log_path) or os.path.getsize(log_path) == 0
+    logged = read_logged_successes(log_path)
+    print(f"Log file            : {log_path}")
+    if write_header:
+        print("    WARNING: this log is new or empty, so earlier imports cannot "
+              "be detected.")
+    else:
+        print(f"    {len(logged)} deposit(s) already logged as successful")
+    already_imported = []
+    no_media = []
 
     work_dir = tempfile.mkdtemp(prefix="aviary_marc_")
     totals = {"resource": 0, "media": 0, "indexes": 0, "captions": 0}
@@ -1897,6 +2133,41 @@ def main(argv=None):
             if write_header:
                 log_writer.writeheader()
             for resource_dir in resource_dirs:
+                name = os.path.basename(resource_dir.rstrip(os.sep))
+                key = deposit_log_key(parse_prop_file(
+                    os.path.join(resource_dir, "project.prop")))
+                if key is None:
+                    print(f"\n    WARNING: {name} has no depositnumber, so the "
+                          f"log cannot show whether it was already imported.")
+                elif key in logged:
+                    earlier = logged[key]
+                    where = (f"{earlier.get('date', '')} "
+                             f"{earlier.get('URL', '')}").strip()
+                    if not args.force:
+                        print(f"\n    ERROR: {name} was already imported "
+                              f"successfully ({where}); skipping it. Use "
+                              f"--force to import it again.")
+                        already_imported.append(name)
+                        continue
+                    print(f"\n    WARNING: {name} was already imported "
+                          f"successfully ({where}); importing it again "
+                          f"because of --force.")
+                # Check for media before a collection, resource or URN is made.
+                if not has_media(resource_dir):
+                    print(f"\n    ERROR: no media files found for {name}; no "
+                          f"resource or URN created.")
+                    no_media.append(name)
+                    log_writer.writerow(build_failure_log_row(resource_dir))
+                    log_fh.flush()
+                    continue
+                try:
+                    client, collection_id = client_and_collection(
+                        org_by_dir[resource_dir])
+                except Exception as exc:  # skip only this deposit
+                    print(f"\n    ERROR preparing {resource_dir}: {exc}")
+                    log_writer.writerow(build_failure_log_row(resource_dir))
+                    log_fh.flush()
+                    continue
                 try:
                     counts = process_resource_directory(
                         client, collection_id, resource_dir, args, work_dir)
@@ -1912,6 +2183,12 @@ def main(argv=None):
                         log_row["Success"] = (
                             "Success" if counts.get("resource") and
                             counts.get("media", 0) > 0 else "Failure")
+                        if log_row["Success"] == "Success":
+                            if key:
+                                logged[key] = log_row
+                            if args.dry_run:
+                                # Never let a preview look like a real import.
+                                log_row["Success"] = "Dry run"
                         log_writer.writerow(log_row)
                         log_fh.flush()
                 except Exception as exc:  # keep going through the rest of the batch
@@ -1922,11 +2199,20 @@ def main(argv=None):
     print(f"\n    Log written to: {log_path}")
 
     print("\n=== Summary ===")
-    print(f"    Collection : {collection_title} (id {collection_id})")
+    print(f"    Collection : {collection_title}")
+    for org_id, collection_id in collections.items():
+        print(f"        organization {org_id} -> collection id {collection_id}")
     print(f"    Resources  : {totals['resource']}")
     print(f"    Media files: {totals['media']}")
     print(f"    Indexes    : {totals['indexes']}")
     print(f"    Captions   : {totals['captions']}")
+    if already_imported:
+        print(f"    ERROR: {len(already_imported)} deposit(s) skipped, already "
+              f"imported (use --force to import again): "
+              f"{', '.join(already_imported)}")
+    if no_media:
+        print(f"    ERROR: {len(no_media)} deposit(s) skipped, no media files "
+              f"found: {', '.join(no_media)}")
 
 
 if __name__ == "__main__":
